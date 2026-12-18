@@ -200,7 +200,7 @@
       antialias: true, blinking: true, popIn: 'pop', texFormat: 'svg', shimmer: true, shimmerStyle: 'soft', reflFade: true,
       lookAtViewer: true, followMii: true, maxFps: 0, showFps: false, showNames: true, soundOn: true,
       orbitSens: 100, zoomMode: 'smooth', panMomentum: true, orbitMomentum: true, throwMiis: false,
-      uiScale: 100, hideToggleBtn: true, highLimit: false
+      uiScale: 100, hideToggleBtn: true, highLimit: false, lodEnabled: true, lodDistance: 100
     };
     try {
       const raw = localStorage.getItem(SETTINGS_KEY);
@@ -233,6 +233,8 @@
         if (typeof o.panMomentum === 'boolean') d.panMomentum = o.panMomentum;
         if (typeof o.orbitMomentum === 'boolean') d.orbitMomentum = o.orbitMomentum;
         d.throwMiis = o.throwMiis === true;
+        if (typeof o.lodEnabled === 'boolean') d.lodEnabled = o.lodEnabled;
+        if (Number.isFinite(o.lodDistance)) d.lodDistance = Math.max(50, Math.min(200, Math.round(o.lodDistance)));
         if (Number.isFinite(o.uiScale)) d.uiScale = Math.max(UI_SCALE_MIN, Math.min(UI_SCALE_MAX, Math.round(o.uiScale)));
         if (typeof o.hideToggleBtn === 'boolean') d.hideToggleBtn = o.hideToggleBtn;
       }
@@ -335,6 +337,18 @@
         display: flex;
         align-items: center;
         gap: 10px;
+      }
+      .wii-pill-status {
+        display: inline-block;
+        white-space: nowrap;
+        will-change: transform, opacity;
+      }
+      .wii-pill-status.roll-in {
+        animation: wiiPillRollIn 0.32s cubic-bezier(0.2, 0.75, 0.25, 1) both;
+      }
+      @keyframes wiiPillRollIn {
+        from { transform: translateY(115%); opacity: 0; }
+        to { transform: translateY(0); opacity: 0.75; }
       }
       .wii-hud-bottom {
         position: absolute;
@@ -1887,6 +1901,65 @@ diffuseColor.rgb = mix(diffuseColor.rgb, uFadeColor, plazaFade);
     return checker;
   }
 
+  // MII_PLAZA_DISTANCE_LOD_STAGE2
+  // Resource indices match Mii Creator: Low=0, Middle=1, High=2.
+  // Thresholds are deliberately separated for downgrade/upgrade hysteresis.
+  function choosePlazaResourceLod(maxType, distance, currentType = null, distanceScale = 100) {
+    const max = Math.max(0, Math.min(2, Math.round(Number(maxType) || 0)));
+    const scale = Math.max(0.5, Math.min(2, (Number(distanceScale) || 100) / 100));
+    const d = Math.max(0, Number(distance) || 0) / scale;
+    if (max === 0) return 0;
+    if (max === 1) {
+      if (currentType === 0) return d < 29 ? 1 : 0;
+      return d > 34 ? 0 : 1;
+    }
+    if (currentType === 0) {
+      if (d < 15) return 2;
+      return d < 32 ? 1 : 0;
+    }
+    if (currentType === 1) {
+      if (d > 39) return 0;
+      return d < 15 ? 2 : 1;
+    }
+    if (currentType === 2) {
+      if (d > 39) return 0;
+      return d > 22 ? 1 : 2;
+    }
+    if (d > 39) return 0;
+    return d > 22 ? 1 : 2;
+  }
+
+  // Shared base display scale calibrated from the first Mii in this plaza.
+  let plazaBaseDisplayScale = null;
+
+  // Shared head-size reference for this plaza session. Independent of total Mii height.
+  let plazaHeadReferenceSize = null;
+
+  // Measure the rendered mesh bounds, including the current pose of skinned meshes.
+  // This avoids the stale bind-pose bounds returned by a normal Box3 on some body packs.
+  function measureMiiBounds(THREE, root) {
+    const box = new THREE.Box3();
+    const vertex = new THREE.Vector3();
+    let found = false;
+    root.updateMatrixWorld(true);
+    root.traverse((obj) => {
+      if (!obj.isMesh || obj.visible === false || !obj.geometry) return;
+      const position = obj.geometry.attributes && obj.geometry.attributes.position;
+      if (!position) return;
+      for (let i = 0; i < position.count; i++) {
+        vertex.fromBufferAttribute(position, i);
+        if (obj.isSkinnedMesh && typeof obj.applyBoneTransform === 'function') {
+          obj.applyBoneTransform(i, vertex);
+        }
+        vertex.applyMatrix4(obj.matrixWorld);
+        box.expandByPoint(vertex);
+        found = true;
+      }
+    });
+    if (!found) box.setFromObject(root);
+    return box;
+  }
+
   // Lowest point of the *skinned* body mesh (what you actually see), in world space.
   // The old grounding used the un-skinned bounding box, which ignores BoneScaler's
   // height/build scaling, so shorter Miis ended up hovering.
@@ -2017,38 +2090,61 @@ diffuseColor.rgb = mix(diffuseColor.rgb, uFadeColor, plazaFade);
   function clipLoopsSmoothly(clip) {
     if (!clip || !Array.isArray(clip.tracks) || !clip.tracks.length) return true;
     if (clipLoopCache.has(clip)) return clipLoopCache.get(clip);
+
+    // Compare the pose actually sampled at the loop boundary, not merely the final
+    // stored keyframe. Some packs end tracks before clip.duration, which makes the
+    // old first/last-array comparison miss the snap that Three.js produces on wrap.
+    const duration = Number.isFinite(clip.duration) && clip.duration > 0 ? clip.duration : 0;
     let big = false;
     let soft = 0;
+
     for (const tr of clip.tracks) {
-      const v = tr && tr.values;
-      if (!v || !v.length) continue;
+      if (!tr || !tr.values || !tr.values.length) continue;
       const size = typeof tr.getValueSize === 'function' ? tr.getValueSize() : 3;
-      if (v.length < size * 2) continue;
-      const last = v.length - size;
-      if (size === 4) { // rotation: angle between the first and the last orientation
+      if (tr.values.length < size * 2) continue;
+
+      let first = null;
+      let last = null;
+      try {
+        if (typeof tr.createInterpolant === 'function') {
+          const interpolant = tr.createInterpolant();
+          first = Array.from(interpolant.evaluate(0));
+          last = Array.from(interpolant.evaluate(duration));
+        }
+      } catch (_) {}
+      if (!first || !last || first.length < size || last.length < size) {
+        const v = tr.values;
+        first = Array.from(v).slice(0, size);
+        last = Array.from(v).slice(v.length - size);
+      }
+
+      if (size === 4) {
         let dot = 0;
-        for (let c = 0; c < 4; c++) dot += v[c] * v[last + c];
+        for (let c = 0; c < 4; c++) dot += first[c] * last[c];
         const ang = 2 * Math.acos(Math.min(1, Math.abs(dot)));
         if (ang > LOOP_JUMP_ANGLE) big = true;
         else if (ang > LOOP_JUMP_SOFT) soft++;
-      } else { // position / scale: jump relative to how far the track moves
+      } else {
         let range = 0;
         let jump = 0;
+        const values = tr.values;
         for (let c = 0; c < size; c++) {
           let mn = Infinity;
           let mx = -Infinity;
-          for (let i = c; i < v.length; i += size) {
-            if (v[i] < mn) mn = v[i];
-            if (v[i] > mx) mx = v[i];
+          for (let i = c; i < values.length; i += size) {
+            const n = values[i];
+            if (n < mn) mn = n;
+            if (n > mx) mx = n;
           }
           range = Math.max(range, mx - mn);
-          jump = Math.max(jump, Math.abs(v[c] - v[last + c]));
+          jump = Math.max(jump, Math.abs(first[c] - last[c]));
         }
         if (range > 1e-4 && jump > range * LOOP_JUMP_POS && jump > range * 0.5) big = true;
         else if (range > 1e-4 && jump > range * LOOP_JUMP_POS) soft++;
       }
       if (big) break;
     }
+
     const ok = !big && soft < LOOP_JUMP_COUNT;
     clipLoopCache.set(clip, ok);
     return ok;
@@ -2166,7 +2262,7 @@ diffuseColor.rgb = mix(diffuseColor.rgb, uFadeColor, plazaFade);
     return out;
   }
 
-  async function buildFullMiiActor(THREE, entry, shadowTex, idx) {
+  async function buildFullMiiActor(THREE, entry, shadowTex, idx, requestedLodType = null) {
     const mc = getMC();
     const wrapper = new THREE.Group();
     let miiRoot = null;
@@ -2181,6 +2277,8 @@ diffuseColor.rgb = mix(diffuseColor.rgb, uFadeColor, plazaFade);
     let allActions = [];
     let miiDisplayName = '';
     let miiObj = null;
+    let actorLodResourceType = null;
+    let actorBodyModelName = null;
     const actionKeys = new Map();
     let actorStyleKey = 0;
     let headBone = null;
@@ -2229,13 +2327,36 @@ diffuseColor.rgb = mix(diffuseColor.rgb, uFadeColor, plazaFade);
         }
 
         const studioBytes = typeof mii.export === 'function' ? mii.export('studioData') : null;
-        const options = {
+      let selectedResourceType = 2;
+      try {
+        if (typeof mc.getSelectedFFLResourceType === 'function') {
+          selectedResourceType = Math.max(0, Math.min(2, Math.round(Number(await mc.getSelectedFFLResourceType()) || 0)));
+        }
+      } catch (_) {}
+      let effectiveLodType = requestedLodType == null
+        ? selectedResourceType
+        : Math.max(0, Math.min(selectedResourceType, Math.round(Number(requestedLodType) || 0)));
+      let fflModule = typeof mc.getFFLModule === 'function' ? mc.getFFLModule() : undefined;
+      if (effectiveLodType < selectedResourceType && typeof mc.createFFLModuleForResourceType === 'function') {
+        try {
+          fflModule = await mc.createFFLModuleForResourceType(effectiveLodType);
+        } catch (lodError) {
+          console.warn('[MiiPlaza] Could not initialize lower-detail FFL resource; keeping selected quality:', lodError);
+          effectiveLodType = selectedResourceType;
+          fflModule = typeof mc.getFFLModule === 'function' ? mc.getFFLModule() : undefined;
+        }
+      } else if (effectiveLodType < selectedResourceType) {
+        // Without the independent module bridge, never pretend a lower tier was applied.
+        effectiveLodType = selectedResourceType;
+      }
+      actorLodResourceType = effectiveLodType;
+      const options = {
           data: studioBytes || entry.data || entry.studioData,
           additionalInfo,
           drawBody: true,
           // open eyes, plus a blink mask for each Mii unless blinking is switched off (then it is never loaded)
           expression: plazaRuntime.blinking ? [0, BLINK_EXPRESSION] : [0],
-          module: typeof mc.getFFLModule === 'function' ? mc.getFFLModule() : undefined,
+          module: fflModule,
           renderer: typeof mc.getSharedRenderer === 'function' ? mc.getSharedRenderer() : undefined,
           type: 0,
           isTemporary: false,
@@ -2273,7 +2394,12 @@ diffuseColor.rgb = mix(diffuseColor.rgb, uFadeColor, plazaFade);
         }
 
         const bodyModels = typeof mc.getBodyModels === 'function' ? mc.getBodyModels() : null;
-        const bodyName = typeof mc.getDefaultBodyModelName === 'function' ? mc.getDefaultBodyModelName() : null;
+        const defaultBodyName = typeof mc.getDefaultBodyModelName === 'function' ? mc.getDefaultBodyModelName() : null;
+        const bodyTypeNames = { 0: defaultBodyName, 1: 'wiiu', 2: 'miitomo', 3: 'wii', 4: 'switch', 5: 'streetpass' };
+        const rawBodyType = Number(additionalInfo && additionalInfo.bodyType);
+        const requestedBodyName = Number.isFinite(rawBodyType) && rawBodyType >= 0 ? bodyTypeNames[rawBodyType] : defaultBodyName;
+        const bodyName = requestedBodyName && bodyModels && bodyModels.has(requestedBodyName) ? requestedBodyName : defaultBodyName;
+        actorBodyModelName = bodyName;
         const styleKey = mii.gender !== undefined ? mii.gender : 0;
 
         let bodyModelBase = null;
@@ -2338,45 +2464,11 @@ diffuseColor.rgb = mix(diffuseColor.rgb, uFadeColor, plazaFade);
             if (!walkAction && allActions.length >= 4) walkAction = allActions[allActions.length - 4].action;
           }
 
-          // Harvest all animations across EVERY loaded body model pack in getBodyModels()
-          if (bodyModels && typeof bodyModels.entries === 'function') {
-            for (const [modelSetName, styleMap] of bodyModels.entries()) {
-              if (!styleMap || typeof styleMap.get !== 'function') continue;
-              const otherBase = styleMap.get(styleKey) || styleMap.get(0);
-              if (!otherBase) continue;
-
-              const clipPairs = [];
-              if (Array.isArray(otherBase.clips)) {
-                otherBase.clips.forEach((c, ci) => {
-                  if (c) clipPairs.push([c.name || `clip_${ci}`, c]);
-                });
-              }
-              if (otherBase.actions instanceof Map) {
-                for (const [k, act] of otherBase.actions.entries()) {
-                  const c = act?.getClip ? act.getClip() : null;
-                  if (c) clipPairs.push([String(k), c]);
-                }
-              }
-
-              for (const [rawName, extraClip] of clipPairs) {
-                const uniqueTag = `${modelSetName}:${rawName}`;
-                if (seenClipKeys.has(uniqueTag)) continue;
-                seenClipKeys.add(uniqueTag);
-                try {
-                  const extraAction = animController.mixer.clipAction(extraClip);
-                  extraAction.enabled = true;
-                  extraAction.setEffectiveWeight(1);
-                  allActions.push({
-                    key: uniqueTag,
-                    action: extraAction,
-                    clip: extraClip,
-                    duration: extraClip.duration || 1,
-                    fromPack: String(modelSetName)
-                  });
-                } catch (_) {}
-              }
-            }
-          }
+          // IMPORTANT: do not register clips from other body-model packs on this Mii's mixer.
+          // Each body pack has its own skeleton paths and clip bindings. Creating cross-pack
+          // actions here can leave invalid PropertyMixer bindings in Three.js; an LOD rebuild
+          // then exposes them when an action is activated. This controller is intentionally
+          // limited to the selected body's own bodyModelBase.clips and bodyModelAnimations.
 
           // Only keep clips that belong on THIS skeleton. The packs use different bone names, rest poses and
           // scales (Miitomo: Skl_Root / Leg_1_L, Wii / Wii U / Switch: skl_root / foot_l1, StreetPass has no legs),
@@ -2401,7 +2493,7 @@ diffuseColor.rgb = mix(diffuseColor.rgb, uFadeColor, plazaFade);
             };
             const keep = allActions.filter((e) => {
               if (e.action === walkAction || e.action === walkBase) return true;
-              if (bodyKey !== 'miitomo' && e.fromPack && e.fromPack.toLowerCase() !== bodyKey) return false;
+              if (e.fromPack && e.fromPack.toLowerCase() !== bodyKey) return false;
               return bindsHere(e.clip);
             });
             if (keep.length >= 1) {
@@ -2546,23 +2638,79 @@ diffuseColor.rgb = mix(diffuseColor.rgb, uFadeColor, plazaFade);
       miiRoot.add(torso, head);
     }
 
-    const box = new THREE.Box3().setFromObject(miiRoot);
-    const size = new THREE.Vector3();
-    box.getSize(size);
-    if (size.y > 0.001) {
-      const s = 1.35 / size.y;
-      miiRoot.scale.multiplyScalar(s);
-      const box2 = new THREE.Box3().setFromObject(miiRoot);
-      miiRoot.position.y -= box2.min.y;
+    // Calibrate ONE shared display scale from the first Mii's unscaled model.
+    // Do not fit every Mii separately: doing that would erase genuine height
+    // differences and let head/accessory geometry change the body scale.
+    try {
+      if (!Number.isFinite(plazaBaseDisplayScale) || plazaBaseDisplayScale <= 0) {
+        miiRoot.updateMatrixWorld(true);
+        const baseBounds = new THREE.Box3().setFromObject(miiRoot);
+        const baseSize = new THREE.Vector3();
+        baseBounds.getSize(baseSize);
+        if (Number.isFinite(baseSize.y) && baseSize.y > 0.001) {
+          plazaBaseDisplayScale = 1.35 / baseSize.y;
+          console.log(`[MiiPlaza] Shared base display scale: ${plazaBaseDisplayScale.toFixed(5)}`);
+        }
+      }
+      if (Number.isFinite(plazaBaseDisplayScale) && plazaBaseDisplayScale > 0) {
+        miiRoot.scale.multiplyScalar(plazaBaseDisplayScale);
+        miiRoot.updateMatrixWorld(true);
+      }
+    } catch (e) {
+      console.warn('[MiiPlaza] base display-size scaling failed:', e);
     }
 
-    wrapper.add(miiRoot);
-
-    // Ground the Mii using the real skinned mesh after height/build scaling (see measureLowestSkinnedY)
+    // Apply each Mii's own native height/build bone scaling AFTER the shared base
+    // scale. This preserves real short/tall and slim/broad body differences.
+    // Mii root to a fixed height: that would erase the user's body-size settings.
     try {
       if (built?.boneScaler && built?.bodyScale) {
         built.boneScaler.apply(built.bodyScale, { x: 1, y: 1, z: 1 });
       }
+    } catch (e) {
+      console.warn('[MiiPlaza] body-scale application failed:', e);
+    }
+
+    // Normalize only the Mii head model. The body/root keeps its native height and
+    // build; scaling headModel also keeps attached hair and head accessories aligned.
+    try {
+      const headModel = built?.headModel;
+      if (headModel) {
+        if (typeof mc.Dp === 'function' && built?.miiGroup && built?.bodyModel) {
+          const bodyName = typeof mc.getDefaultBodyModelName === 'function'
+            ? mc.getDefaultBodyModelName()
+            : 'wiiu';
+          mc.Dp(built.miiGroup, bodyName, built.bodyModel, headModel);
+        }
+        miiRoot.updateMatrixWorld(true);
+        headModel.updateMatrixWorld(true);
+        const headGeometry = headModel.getObjectByName?.('miiHead') || headModel;
+        const headBounds = new THREE.Box3().setFromObject(headGeometry);
+        const headSize = new THREE.Vector3();
+        headBounds.getSize(headSize);
+        const headMetric = Math.max(headSize.x, headSize.y, headSize.z);
+        if (Number.isFinite(headMetric) && headMetric > 0.001) {
+          if (!Number.isFinite(plazaHeadReferenceSize) || plazaHeadReferenceSize <= 0) {
+            plazaHeadReferenceSize = headMetric;
+            console.log(`[MiiPlaza] Reference head size: ${headMetric.toFixed(4)}`);
+          }
+          const headScale = plazaHeadReferenceSize / headMetric;
+          if (Number.isFinite(headScale) && headScale >= 0.5 && headScale <= 2) {
+            headModel.scale.multiplyScalar(headScale);
+            headModel.updateMatrixWorld(true);
+          } else {
+            console.warn('[MiiPlaza] Skipped unusual head-size ratio:', headScale);
+          }
+        }
+      }
+    } catch (e) {
+      console.warn('[MiiPlaza] head-size normalization failed:', e);
+    }
+
+    wrapper.add(miiRoot);
+
+    // Ground the Mii using the actual skinned vertices after normalization.
+    try {
       const lowestY = measureLowestSkinnedY(THREE, wrapper);
       if (Number.isFinite(lowestY) && Math.abs(lowestY) < 3) {
         miiRoot.position.y -= lowestY;
@@ -2618,7 +2766,9 @@ diffuseColor.rgb = mix(diffuseColor.rgb, uFadeColor, plazaFade);
       blinkClosed: false,
       blinkAgain: false,
       currentAction: null,
-      miiDisplayName: miiDisplayName || `Mii ${idx + 1}`
+      miiDisplayName: miiDisplayName || `Mii ${idx + 1}`,
+      bodyModelName: actorBodyModelName || (typeof mc.getDefaultBodyModelName === 'function' ? mc.getDefaultBodyModelName() : 'wiiu'),
+      lodResourceType: actorLodResourceType == null ? 2 : actorLodResourceType
     };
   }
 
@@ -2794,9 +2944,12 @@ diffuseColor.rgb = mix(diffuseColor.rgb, uFadeColor, plazaFade);
           <div id="mii-plaza-info-rows"></div>
         </div>
         <div class="wii-hud-top">
-          <div class="wii-pill">
-            <span>Mii Plaza</span>
-            <span id="mii-plaza-count" style="opacity:0.75;font-size:12px;">0 Miis</span>
+          <div style="display:flex;flex-direction:column;gap:6px;align-items:flex-start;">
+            <div class="wii-pill">
+              <span>Mii Plaza</span>
+              <span id="mii-plaza-count" class="wii-pill-status" style="opacity:0.75;font-size:12px;">0 Miis</span>
+            </div>
+            <button id="mii-plaza-create-btn" class="wii-action-btn" style="padding:4px 12px;font-size:12px;" title="Create a new Mii in the editor">+ Create Mii</button>
           </div>
           <div class="wii-hud-right">
           <div class="wii-pill" style="gap:8px;">
@@ -2823,6 +2976,16 @@ diffuseColor.rgb = mix(diffuseColor.rgb, uFadeColor, plazaFade);
         </div>
         <div id="mii-plaza-fps" class="wii-fps" style="display:none"></div>
         <div id="mii-plaza-toast" class="wii-toast">UI hidden &middot; press H to bring it back</div>
+        <div id="mii-plaza-style-modal" class="wii-settings-modal">
+          <div class="wii-settings-card" style="height:auto;min-height:0;width:min(320px,calc(100% - 32px));" role="dialog" aria-label="Choose style">
+            <div class="wii-settings-head">Create Mii</div>
+            <div style="display:flex;gap:10px;margin-top:8px;">
+              <button id="mii-plaza-style-male" class="wii-action-btn" style="flex:1;">Male</button>
+              <button id="mii-plaza-style-female" class="wii-action-btn" style="flex:1;">Female</button>
+            </div>
+            <button id="mii-plaza-style-cancel" class="wii-action-btn" style="margin-top:10px;width:100%;">Cancel</button>
+          </div>
+        </div>
         <div id="mii-plaza-settings" class="wii-settings-modal">
           <div class="wii-settings-card" role="dialog" aria-label="Settings">
             <div class="wii-settings-head">Settings</div>
@@ -2909,6 +3072,16 @@ diffuseColor.rgb = mix(diffuseColor.rgb, uFadeColor, plazaFade);
                   <option value="pop">Pop up</option>
                 </select>
               </label>
+              <div class="wii-setting-row" title="Automatically uses lower-detail Mii resources farther from the camera. Your Mii Creator resource setting remains the maximum quality.">
+                <label class="wii-check"><input type="checkbox" id="mii-plaza-lod-check"> Mii LOD</label>
+              </div>
+              <div class="wii-setting-row" title="How far away Miis must be before switching to lower-detail resources. Higher values keep detail farther away.">
+                <span>LOD distance</span>
+                <span class="wii-res-scale">
+                  <input type="range" id="mii-plaza-lod-distance" min="50" max="200" step="5" value="100" aria-label="LOD distance">
+                  <output id="mii-plaza-lod-distance-val">100%</output>
+                </span>
+              </div>
               <label class="wii-setting-row" title="Which image files texture-based themes load (it falls back to the other format if a file is missing)">Theme textures
                 <select id="mii-plaza-texfmt-select">
                   <option value="svg">SVG</option>
@@ -3036,6 +3209,19 @@ diffuseColor.rgb = mix(diffuseColor.rgb, uFadeColor, plazaFade);
         e.currentTarget.blur(); // so Space/Enter doesn't re-trigger it
       });
       overlay.querySelector('#mii-plaza-whistle-btn').addEventListener('click', () => this.gatherMiis());
+      const createBtn = overlay.querySelector('#mii-plaza-create-btn');
+      if (createBtn) createBtn.addEventListener('click', () => this.createMii());
+      const styleModal = overlay.querySelector('#mii-plaza-style-modal');
+      if (styleModal) {
+        const closeStyle = () => styleModal.classList.remove('active');
+        const maleBtn = overlay.querySelector('#mii-plaza-style-male');
+        const femaleBtn = overlay.querySelector('#mii-plaza-style-female');
+        const cancelBtn = overlay.querySelector('#mii-plaza-style-cancel');
+        if (maleBtn) maleBtn.addEventListener('click', () => { closeStyle(); this._openEditor(null, null, 0); });
+        if (femaleBtn) femaleBtn.addEventListener('click', () => { closeStyle(); this._openEditor(null, null, 1); });
+        if (cancelBtn) cancelBtn.addEventListener('click', closeStyle);
+        styleModal.addEventListener('click', (e) => { if (e.target === styleModal) closeStyle(); });
+      }
       overlay.querySelector('#mii-plaza-scatter-btn').addEventListener('click', () => this.scatterMiis());
       overlay.querySelector('#mii-plaza-wave-btn').addEventListener('click', () => this.triggerGroupAnimation());
 
@@ -3117,6 +3303,26 @@ diffuseColor.rgb = mix(diffuseColor.rgb, uFadeColor, plazaFade);
       const blinkSel = overlay.querySelector('#mii-plaza-blink-select');
       blinkSel.value = this.gfx.blinking ? 'on' : 'off';
       blinkSel.addEventListener('change', () => this.setBlinking(blinkSel.value === 'on'));
+      const lodCheck = overlay.querySelector('#mii-plaza-lod-check');
+      const lodDistance = overlay.querySelector('#mii-plaza-lod-distance');
+      const lodDistanceVal = overlay.querySelector('#mii-plaza-lod-distance-val');
+      lodCheck.checked = this.gfx.lodEnabled !== false;
+      lodDistance.value = String(this.gfx.lodDistance || 100);
+      lodDistanceVal.textContent = `${lodDistance.value}%`;
+      lodDistance.disabled = !lodCheck.checked;
+      lodCheck.addEventListener('change', () => {
+        this.gfx.lodEnabled = lodCheck.checked;
+        lodDistance.disabled = !lodCheck.checked;
+        savePlazaSettings(this.gfx);
+        if (!lodCheck.checked) this.forceMaximumLodForAll();
+        else this.refreshLodTargets();
+      });
+      lodDistance.addEventListener('input', () => {
+        this.gfx.lodDistance = Math.max(50, Math.min(200, Number(lodDistance.value) || 100));
+        lodDistanceVal.textContent = `${this.gfx.lodDistance}%`;
+        savePlazaSettings(this.gfx);
+        this.refreshLodTargets();
+      });
       const fpsEl = overlay.querySelector('#mii-plaza-maxfps');
       const fpsVal = overlay.querySelector('#mii-plaza-maxfps-val');
       const fpsLabel = (v) => (v > 0 ? v + ' FPS' : 'Unlimited');
@@ -3747,6 +3953,13 @@ diffuseColor.rgb = mix(diffuseColor.rgb, uFadeColor, plazaFade);
 
     switchClip(actor, nextAction, timeScale = 1.0) {
       if (!nextAction) return;
+      // An AnimationAction is permanently associated with the mixer that created it.
+      // Never play an action retained from a previous LOD model/controller.
+      const liveMixer = actor && actor.animController && actor.animController.mixer;
+      if (!liveMixer || (nextAction._mixer && nextAction._mixer !== liveMixer)) {
+        console.warn('[MiiPlaza] Ignoring animation action owned by a stale/different mixer.');
+        return;
+      }
       if (actor.currentAction === nextAction && nextAction.isRunning()) {
         nextAction.setEffectiveTimeScale(timeScale);
         return;
@@ -3909,23 +4122,98 @@ diffuseColor.rgb = mix(diffuseColor.rgb, uFadeColor, plazaFade);
 
     // ---- Max Miis ---------------------------------------------------------------------------
 
-    updateCount() {
-      const el = this.overlay && this.overlay.querySelector('#mii-plaza-count');
-      if (!el) return;
+    getCountText() {
       const target = Math.min(this.gfx.maxMiis, this.miiRecords.length);
       const n = this.actors.length;
       let text = `${n} Mii${n === 1 ? '' : 's'}`;
       if (n < target) text = `Loading ${n}/${target}...`;
       else if (this.miiRecords.length > n) text += ` (of ${this.miiRecords.length})`;
-      el.textContent = text;
+      return text;
+    }
+
+    showPillMessage(message, duration = 2600) {
+      const el = this.overlay && this.overlay.querySelector('#mii-plaza-count');
+      if (!el) return;
+      clearTimeout(this._pillMessageTimer);
+      el.classList.remove('roll-in');
+      // Restart the small vertical roll animation without forcing a layout read.
+      el.textContent = String(message);
+      requestAnimationFrame(() => {
+        if (!el.isConnected) return;
+        el.classList.add('roll-in');
+      });
+      this._pillMessageTimer = setTimeout(() => {
+        this._pillMessageTimer = null;
+        if (!el.isConnected) return;
+        el.classList.remove('roll-in');
+        el.textContent = this.getCountText();
+        requestAnimationFrame(() => {
+          if (el.isConnected) el.classList.add('roll-in');
+        });
+      }, Math.max(700, duration));
+    }
+
+    updateCount() {
+      const el = this.overlay && this.overlay.querySelector('#mii-plaza-count');
+      if (!el) return;
+      if (this._pillMessageTimer) return; // Keep the temporary status visible; the count is recomputed when it rolls back.
+      el.textContent = this.getCountText();
+    }
+
+    // Build the runtime actor wrapper shared by normal spawning and live editor saves.
+    _createActorFromBuilt(builtActor, idx, options = {}) {
+      const position = options.position || (() => {
+        const angle = Math.random() * Math.PI * 2;
+        const dist = Math.sqrt(Math.random()) * (PLAZA_RADIUS - 3.0);
+        return { x: Math.cos(angle) * dist, y: 0, z: Math.sin(angle) * dist };
+      })();
+      builtActor.wrapper.position.set(position.x, position.y || 0, position.z);
+      builtActor.wrapper.rotation.y = options.rotationY ?? (Math.random() * Math.PI * 2);
+      this.scene.add(builtActor.wrapper);
+      patchSkeletonsOncePerFrame(builtActor.wrapper);
+      if (builtActor.shadow) builtActor.shadow.visible = this.blobShadowsOn();
+
+      const labelEl = document.createElement('div');
+      labelEl.className = 'wii-name-tag';
+      labelEl.textContent = builtActor.miiDisplayName;
+      labelEl.style.display = this.showNames ? 'block' : 'none';
+      this.host.appendChild(labelEl);
+
+      const state = options.state || (Math.random() < 0.65 ? 'walk' : 'idle');
+      const actor = {
+        ...builtActor,
+        labelEl,
+        state,
+        timer: options.timer ?? (state === 'inspect' ? 1e9 : 1.5 + Math.random() * 4.5),
+        targetPos: options.targetPos || this.randomPlazaPoint(),
+        speed: 0.95 + Math.random() * 0.25,
+        walkPhase: Math.random() * Math.PI * 2,
+        baseMiiY: builtActor.miiRoot.position.y,
+        animType: ANIM_TYPES[Math.floor(Math.random() * ANIM_TYPES.length)],
+        animTime: 0,
+        lookTarget: null,
+        lookTimer: 1 + Math.random() * 5,
+        lookYaw: 0,
+        vy: 0,
+        holdHeadY: 1.0,
+        holdDX: 0,
+        holdDZ: 0,
+        grabAction: null
+      };
+      if (actor.state === 'walk' && (actor.walkAction || actor.walkBase)) {
+        this.switchClip(actor, actor.walkAction || actor.walkBase, 1.0);
+      } else if (actor.idleActions.length > 0) {
+        this.switchClip(actor, nextFromShuffleBag(actor), 1.0);
+      }
+      if (options.popIn !== false) this.beginPopIn(actor);
+      return actor;
     }
 
     // Spawns Miis one at a time until there are `maxMiis` of them (or the library runs out).
     // actors[k] always corresponds to miiRecords[k]: spawning appends, trimming pops from the end.
     async spawnMissing(session) {
-      if (this.spawningSession === session) return; // already running for this session
+      if (this.spawningSession === session) return;
       this.spawningSession = session;
-      const THREE = this.THREE;
       try {
         while (
           this.isOpen &&
@@ -3933,55 +4221,39 @@ diffuseColor.rgb = mix(diffuseColor.rgb, uFadeColor, plazaFade);
           this.actors.length < Math.min(this.gfx.maxMiis, this.miiRecords.length)
         ) {
           const i = this.actors.length;
-          const builtActor = await buildFullMiiActor(THREE, this.miiRecords[i], this.shadowTex, i);
-          // plaza was closed (or closed and reopened) while this Mii was still loading
-          if (!this.isOpen || session !== this.session) return;
-          // the Max Miis value or list changed while loading: re-evaluate instead of adding
-          if (this.actors.length !== i || i >= this.gfx.maxMiis) continue;
-
-          const angle = Math.random() * Math.PI * 2;
-          const dist = Math.sqrt(Math.random()) * (PLAZA_RADIUS - 3.0);
-          builtActor.wrapper.position.set(Math.cos(angle) * dist, 0, Math.sin(angle) * dist);
-          builtActor.wrapper.rotation.y = Math.random() * Math.PI * 2;
-          this.scene.add(builtActor.wrapper);
-          patchSkeletonsOncePerFrame(builtActor.wrapper);
-          if (builtActor.shadow) builtActor.shadow.visible = this.blobShadowsOn(); // real shadows replace the blobs; Shadows > Off removes both
-
-          const labelEl = document.createElement('div');
-          labelEl.className = 'wii-name-tag';
-          labelEl.textContent = builtActor.miiDisplayName;
-          labelEl.style.display = this.showNames ? 'block' : 'none';
-          this.host.appendChild(labelEl);
-
-          const actor = {
-            ...builtActor,
-            labelEl,
-            state: Math.random() < 0.65 ? 'walk' : 'idle',
-            timer: 1.5 + Math.random() * 4.5,
-            targetPos: this.randomPlazaPoint(),
-            speed: 0.95 + Math.random() * 0.25,
-            walkPhase: Math.random() * Math.PI * 2,
-            baseMiiY: builtActor.miiRoot.position.y,
-            animType: ANIM_TYPES[Math.floor(Math.random() * ANIM_TYPES.length)],
-            animTime: 0,
-            lookTarget: null,
-            lookTimer: 1 + Math.random() * 5,
-            lookYaw: 0,
-            vy: 0,
-            holdHeadY: 1.0,
-            holdDX: 0,
-            holdDZ: 0,
-            grabAction: null
-          };
-
-          if (actor.state === 'walk' && (actor.walkAction || actor.walkBase)) {
-            this.switchClip(actor, actor.walkAction || actor.walkBase, 1.0);
-          } else if (actor.idleActions.length > 0) {
-            this.switchClip(actor, nextFromShuffleBag(actor), 1.0);
+          if (!Number.isFinite(this._lodMaxResourceType)) {
+            const mc = getMC();
+            try {
+              this._lodMaxResourceType = typeof mc.getSelectedFFLResourceType === 'function'
+                ? Math.max(0, Math.min(2, Math.round(Number(await mc.getSelectedFFLResourceType()) || 0)))
+                : 2;
+            } catch (_) { this._lodMaxResourceType = 2; }
+            // MII_PLAZA_LOD_RESPONSIVE_V1
+            // Warm only the next lower tier while the first Mii is being built.
+            // This avoids loading every parsed FFL archive into RAM up front.
+            if (this._lodMaxResourceType > 0 && !this._lodWarmPromise) {
+              const lowerTier = this._lodMaxResourceType - 1;
+              if (typeof mc.createFFLModuleForResourceType === 'function') {
+                this._lodWarmPromise = Promise.resolve()
+                  .then(() => mc.createFFLModuleForResourceType(lowerTier))
+                  .catch((err) => console.warn('[MiiPlaza] Background LOD warm-up failed:', err));
+              }
+            }
           }
-
-          this.beginPopIn(actor);
-          this.actors.push(actor);
+          const position = this.randomPlazaPoint();
+          const cameraPosition = this.camera ? this.camera.position : { x: 0, y: 0, z: 0 };
+          const initialDistance = Math.hypot(
+            position.x - cameraPosition.x,
+            (position.y || 0) - cameraPosition.y,
+            position.z - cameraPosition.z
+          );
+          const initialLodType = (this.gfx.lodEnabled === false || i === 0)
+            ? this._lodMaxResourceType
+            : choosePlazaResourceLod(this._lodMaxResourceType, initialDistance, null, this.gfx.lodDistance);
+          const builtActor = await buildFullMiiActor(this.THREE, this.miiRecords[i], this.shadowTex, i, initialLodType);
+          if (!this.isOpen || session !== this.session) return;
+          if (this.actors.length !== i || i >= this.gfx.maxMiis) continue;
+          this.actors.push(this._createActorFromBuilt(builtActor, i, { position }));
           this.updateCount();
         }
       } finally {
@@ -5069,6 +5341,17 @@ diffuseColor.rgb = mix(diffuseColor.rgb, uFadeColor, plazaFade);
         row.append(l, v);
         rowsEl.appendChild(row);
       }
+      // [EDIT] Edit Mii button — remove any existing one first (showInfo can be called repeatedly)
+      const oldEdit = card.querySelector('#mii-plaza-edit-btn');
+      if (oldEdit) oldEdit.remove();
+      const editBtn = document.createElement('button');
+      editBtn.id = 'mii-plaza-edit-btn';
+      editBtn.className = 'wii-action-btn';
+      editBtn.textContent = 'Edit Mii';
+      editBtn.style.marginTop = '10px';
+      editBtn.style.width = '100%';
+      editBtn.addEventListener('click', () => this.editMii(actor));
+      card.appendChild(editBtn);
       card.classList.add('active');
     }
 
@@ -5137,6 +5420,171 @@ diffuseColor.rgb = mix(diffuseColor.rgb, uFadeColor, plazaFade);
       });
     }
 
+    forceMaximumLodForAll() {
+      if (!Number.isFinite(this._lodMaxResourceType)) return;
+      for (const actor of this.actors) actor._lodTimer = 0;
+    }
+
+    refreshLodTargets() {
+      for (const actor of this.actors) actor._lodTimer = 0;
+    }
+
+    async prepareActorLOD(actor, targetType) {
+      // Disabled: full-actor preparation duplicated bodies and animation controllers.
+      // The head-only path builds only a temporary FFL representation when needed.
+      return false;
+    }
+
+    // MII_PLAZA_HEAD_ONLY_LOD_REPLACEMENT_V2
+    // Swap only the FFL head representation. The existing body, skeleton,
+    // animation mixer/controller, wrapper, movement state and selection stay live.
+    async rebuildActorLOD(actor, targetType) {
+      if (!actor || this._lodBusy || !this.isOpen || !this.actors.includes(actor)) return;
+      const mc = getMC();
+      if (!mc || typeof mc.createFFLModuleForResourceType !== 'function' || typeof mc.createMiiModel !== 'function') return;
+      if (!actor.built || !actor.built.miiGroup || !actor.built.bodyModel || !actor.built.headModel || actor._lodRebuilding) return;
+      const index = this.actors.indexOf(actor);
+      if (index < 0) return;
+      const maxType = Number.isFinite(this._lodMaxResourceType) ? this._lodMaxResourceType : 2;
+      targetType = Math.max(0, Math.min(maxType, Math.round(Number(targetType) || 0)));
+      if (targetType === actor.lodResourceType) return;
+
+      this._lodBusy = true;
+      actor._lodRebuilding = true;
+      let temporaryBuilt = null;
+      let newHeadAttached = false;
+      const oldHead = actor.built.headModel;
+      const oldCharModel = actor.built.charModel;
+      const oldHeadMetric = (() => {
+        try {
+          this.scene?.updateMatrixWorld(true);
+          const box = new this.THREE.Box3().setFromObject(oldHead);
+          const size = new this.THREE.Vector3();
+          box.getSize(size);
+          return Math.max(size.x, size.y, size.z);
+        } catch (_) { return 0; }
+      })();
+
+      try {
+        const mii = actor.mii || constructMiiFromRecord(mc, actor.entry);
+        if (!mii) throw new Error('Could not reconstruct Mii data for head LOD');
+        const additionalInfo = typeof mc.getAdditionalInfo === 'function'
+          ? mc.getAdditionalInfo(mii)
+          : { hatType: -1, acceType: -1, outfitType: -1, outfitVariant: 0 };
+        const sources = [actor.entry, actor.entry?.additionalInfo, actor.entry?.meta].filter((s) => s && typeof s === 'object');
+        for (const src of sources) {
+          for (const k of [
+            'outfitType', 'outfitVariant', 'eyeSclera', 'favorite', 'gender',
+            'hatCommonColor', 'hatFavoriteColor', 'hatSecondaryColor', 'hatTertiaryColor', 'hatType',
+            'pantsColor', 'shirtColor', 'shoesColor', 'special', 'transferred', 'facePaintColor',
+            'personality', 'favoriteColor', 'hairTipColor', 'eyeRColor', 'mouthRotate', 'eyeShine',
+            'hairTipX', 'hairTipY', 'hairColor', 'hairType',
+            'acceType', 'accePrimaryColor', 'acceSecondaryColor', 'acceTertiaryColor', 'acceVariant'
+          ]) {
+            if (src[k] !== undefined && src[k] !== null) additionalInfo[k] = src[k];
+          }
+        }
+
+        const selected = Number.isFinite(maxType) ? maxType : 2;
+        const module = targetType >= selected
+          ? (typeof mc.getFFLModule === 'function' ? mc.getFFLModule() : undefined)
+          : await mc.createFFLModuleForResourceType(targetType);
+        if (!this.isOpen || !this.actors.includes(actor)) return;
+
+        const studioBytes = typeof mii.export === 'function' ? mii.export('studioData') : null;
+        const shaderType =
+          (typeof mc.getCurrentShaderType === 'function' ? mc.getCurrentShaderType() : null) ||
+          localStorage.getItem('shaderType') || 'wiiu';
+
+        // createMiiModel also creates a temporary body clone internally, but we
+        // deliberately do not install it or create a second AnimationController.
+        // Only its newly generated headModel/charModel are retained.
+        temporaryBuilt = await mc.createMiiModel({
+          data: studioBytes || actor.entry?.data || actor.entry?.studioData,
+          additionalInfo,
+          drawBody: true,
+          expression: plazaRuntime.blinking ? [0, BLINK_EXPRESSION] : [0],
+          module,
+          renderer: typeof mc.getSharedRenderer === 'function' ? mc.getSharedRenderer() : undefined,
+          type: 0,
+          isTemporary: false,
+          shaderType
+        });
+
+        if (!this.isOpen || !this.actors.includes(actor) || this.actors[index] !== actor) {
+          try { temporaryBuilt?.charModel?.dispose?.(); } catch (_) {}
+          return;
+        }
+        const newHead = temporaryBuilt?.headModel;
+        const newCharModel = temporaryBuilt?.charModel;
+        if (!newHead || !newCharModel) throw new Error('FFL head build did not return a head model and character model');
+
+        const bodyName = actor.bodyModelName || (typeof mc.getDefaultBodyModelName === 'function' ? mc.getDefaultBodyModelName() : 'wiiu');
+        if (typeof mc.Dp === 'function') {
+          mc.Dp(actor.built.miiGroup, bodyName, actor.built.bodyModel, newHead);
+        }
+        if (newHead.parent) newHead.parent.remove(newHead);
+        actor.built.miiGroup.add(newHead);
+        newHeadAttached = true;
+        actor.built.miiGroup.updateMatrixWorld(true);
+
+        // Match the outgoing head's actual world-space size. This keeps the
+        // plaza's shared head normalization and individual body height intact.
+        try {
+          const newBox = new this.THREE.Box3().setFromObject(newHead);
+          const newSize = new this.THREE.Vector3();
+          newBox.getSize(newSize);
+          const newMetric = Math.max(newSize.x, newSize.y, newSize.z);
+          const ratio = oldHeadMetric > 0.001 && newMetric > 0.001 ? oldHeadMetric / newMetric : 1;
+          if (Number.isFinite(ratio) && ratio >= 0.5 && ratio <= 2) newHead.scale.multiplyScalar(ratio);
+        } catch (sizeError) {
+          console.warn('[MiiPlaza] Could not normalize replacement head size:', sizeError);
+        }
+        newHead.updateMatrixWorld(true);
+
+        // Commit only after the replacement head has been generated and attached.
+        if (oldHead.parent) oldHead.parent.remove(oldHead);
+        actor.built.headModel = newHead;
+        actor.built.charModel = newCharModel;
+        actor.built.hatModel = temporaryBuilt.hatModel || null;
+        actor.maskMeshes = collectFaceMaskMeshes(newHead, index);
+        actor.canBlink = !!(
+          plazaRuntime.blinking && newCharModel && typeof newCharModel.setExpression === 'function' &&
+          newCharModel.maskTextures && newCharModel.maskTextures[0] &&
+          newCharModel.maskTextures[BLINK_EXPRESSION]
+        );
+        actor.blinkClosed = false;
+        if (actor.canBlink) {
+          try { newCharModel.setExpression(0); } catch (_) {}
+        }
+        actor.lodResourceType = targetType;
+        actor._lodTimer = 0.5;
+
+        // The old face owns its FFL textures. Dispose only its character-model
+        // resources; never dispose shared body geometry/materials or body mixers.
+        try { oldCharModel?.dispose?.(); } catch (disposeError) {
+          console.warn('[MiiPlaza] Old head resource cleanup failed:', disposeError);
+        }
+        // Detach the unused temporary body clone. Its GLTF geometry is shared
+        // with the app's body-model cache, so intentionally do not dispose it.
+        try {
+          if (temporaryBuilt.bodyModel?.parent) temporaryBuilt.bodyModel.parent.remove(temporaryBuilt.bodyModel);
+        } catch (_) {}
+        console.log(`[MiiPlaza] Head-only LOD ${index + 1}: ${maxType} -> ${targetType}`);
+      } catch (error) {
+        if (newHeadAttached && temporaryBuilt?.headModel && actor.built.headModel !== temporaryBuilt.headModel) {
+          try { temporaryBuilt.headModel.parent?.remove(temporaryBuilt.headModel); } catch (_) {}
+        }
+        try {
+          if (temporaryBuilt?.charModel && actor.built.charModel !== temporaryBuilt.charModel) temporaryBuilt.charModel.dispose?.();
+        } catch (_) {}
+        console.warn('[MiiPlaza] Head-only LOD transition failed; keeping current Mii:', error);
+      } finally {
+        actor._lodRebuilding = false;
+        this._lodBusy = false;
+      }
+    }
+
     updateActors(THREE, dt) {
       const mc = getMC();
       const defaultBodyName = typeof mc.getDefaultBodyModelName === 'function' ? mc.getDefaultBodyModelName() : 'wiiu';
@@ -5171,6 +5619,21 @@ diffuseColor.rgb = mix(diffuseColor.rgb, uFadeColor, plazaFade);
         const a = this.actors[i];
         a.timer -= dt;
         if (a.spawn) this.updatePopIn(a, dt);
+
+        // HEAD-ONLY LOD: keep the live body, skeleton and animation mixer untouched.
+        a._lodTimer = Number.isFinite(a._lodTimer) ? a._lodTimer - dt : (0.06 + (i % 5) * 0.02);
+        if (a._lodTimer <= 0) {
+          a._lodTimer = 0.10 + (i % 4) * 0.02;
+          if (!a._lodRebuilding && !a.spawn && this.actors.length > 0 && Number.isFinite(this._lodMaxResourceType)) {
+            const cp = this.camera.position;
+            const wp = a.wrapper.position;
+            const lodDistance = Math.hypot(wp.x - cp.x, wp.y + 0.7 - cp.y, wp.z - cp.z);
+            const desiredLod = this.gfx.lodEnabled === false
+              ? this._lodMaxResourceType
+              : choosePlazaResourceLod(this._lodMaxResourceType, lodDistance, a.lodResourceType, this.gfx.lodDistance);
+            if (desiredLod !== a.lodResourceType && !this._lodBusy) this.rebuildActorLOD(a, desiredLod);
+          }
+        }
 
         // Collision avoidance between Miis
         if (!isAirborne(a)) {
@@ -5310,8 +5773,20 @@ diffuseColor.rgb = mix(diffuseColor.rgb, uFadeColor, plazaFade);
         if (seen && a._mxCulled) this.setMatrixCulled(a, false); // back in view: its matrices are needed again
         if (!seen) continue;
 
-        if (a.animController) {
+        // A disposed controller can remain referenced briefly during an LOD swap.
+        // Never update a controller after cleanup() has nulled its mixer.
+        if (a.animController && a.animController.mixer && typeof a.animController.update === 'function') {
           a.animController.update(dt);
+        } else if (a.animController && !a.animController.mixer) {
+          // Detach the stale controller and its actions; the actor can still use
+          // procedural movement while a valid model/controller is restored.
+          a.animController = null;
+          a.currentAction = null;
+          a.actionKeys = null;
+          a.walkAction = null;
+          a.walkBase = null;
+          a.idleActions = [];
+          a._playingOnce = false;
         }
         if (a.walkProc === 'legs' && (a.state === 'walk' || a.state === 'gather')) this.applyProceduralWalk(a);
         this.constrainHead(a);
@@ -5695,6 +6170,214 @@ diffuseColor.rgb = mix(diffuseColor.rgb, uFadeColor, plazaFade);
       }
     }
 
+    // [EDIT] Open the Mii Editor for a specific actor, then return to the plaza on shutdown.
+    editMii(actor) {
+      if (!actor || !actor.mii) return;
+      this._openEditor(actor.mii, actor, (actor.mii.gender || 0));
+    }
+
+    // [CREATE] Show a small Male/Female pop-up, then open the editor with a blank Mii.
+    createMii() {
+      const modal = this.overlay.querySelector('#mii-plaza-style-modal');
+      if (modal) modal.classList.add('active');
+    }
+
+    _openEditor(miiSource, actor, gender) {
+      const mc = getMC();
+      const MiiEditor = mc && (mc.MiiEditor || window.MiiEditor);
+      if (!MiiEditor) {
+        this.showPillMessage('MiiEditor not reachable');
+        console.error('[MiiPlaza] MiiEditor is not available.');
+        return;
+      }
+
+      const editId = actor && actor.entry && actor.entry.id != null ? actor.entry.id : null;
+      if (actor && editId == null) {
+        this.showPillMessage('Cannot edit: library ID missing');
+        console.error('[MiiPlaza] actor.entry.id is missing:', actor);
+        return;
+      }
+      const actorIndex = actor ? this.actors.indexOf(actor) : -1;
+      const returnState = {
+        camAngle: this.camAngle, camPitch: this.camPitch, camDist: this.camDist,
+        camTarget: { x: this.camTarget.x, z: this.camTarget.z },
+        actorPosition: actor ? {
+          x: actor.wrapper.position.x, y: actor.wrapper.position.y,
+          z: actor.wrapper.position.z, rotY: actor.wrapper.rotation.y
+        } : null,
+        actor, wasSelected: !!actor && this.selectedActor === actor
+      };
+      this._returnState = returnState;
+
+      try {
+        const current = MiiEditor.getCurrentEditor && MiiEditor.getCurrentEditor();
+        if (current) current.shutdown(false, false);
+      } catch (err) {
+        console.warn('[MiiPlaza] Could not close previous editor:', err);
+      }
+      this.pauseForEditor();
+      const libEl = document.querySelector('.mii-library');
+      if (libEl) libEl.style.display = 'none';
+
+      let sourceData;
+      if (miiSource) {
+        try {
+          sourceData = typeof miiSource.exportBase64 === 'function'
+            ? miiSource.exportBase64('miic') : miiSource;
+        } catch (err) {
+          console.error('[MiiPlaza] Could not serialize Mii:', err);
+          this.showPillMessage('Could not load Mii data');
+          if (libEl) libEl.style.display = '';
+          this.resumeFromEditor();
+          return;
+        }
+      }
+
+      const saveToLibrary = async (miiData) => {
+        const url = actor ? `/api/library/${encodeURIComponent(String(editId))}` : '/api/library';
+        const response = await fetch(url, {
+          method: actor ? 'PATCH' : 'PUT',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ data: miiData })
+        });
+        if (!response.ok) {
+          let message = await response.text();
+          try { const parsed = JSON.parse(message); if (parsed && parsed.message) message = parsed.message; } catch (_) {}
+          throw new Error(`HTTP ${response.status}: ${message || response.statusText}`);
+        }
+        const body = await response.text();
+        if (!body) return { ok: true };
+        try { return JSON.parse(body); } catch (_) { return { ok: true }; }
+      };
+
+      const restorePlaza = async (selectionActor, focusNew = false) => {
+        const libElAfter = document.querySelector('.mii-library');
+        if (libElAfter) libElAfter.style.display = '';
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        this.resumeFromEditor();
+        if (selectionActor && this.actors.includes(selectionActor)) {
+          this.showInfo(selectionActor);
+          if (!focusNew) {
+            this.camAngle = returnState.camAngle;
+            this.camPitch = returnState.camPitch;
+            this.camDist = returnState.camDist;
+            this.camDistTarget = returnState.camDist;
+            this.camTarget.x = returnState.camTarget.x;
+            this.camTarget.z = returnState.camTarget.z;
+          }
+        } else {
+          this.camAngle = returnState.camAngle;
+          this.camPitch = returnState.camPitch;
+          this.camDist = returnState.camDist;
+          this.camDistTarget = returnState.camDist;
+          this.camTarget.x = returnState.camTarget.x;
+          this.camTarget.z = returnState.camTarget.z;
+        }
+      };
+
+      try {
+        new MiiEditor(
+          gender,
+          async (miiData, saved) => {
+            let selectedAfter = null;
+            let focusNew = false;
+            if (saved === true && miiData) {
+              try {
+                const result = await saveToLibrary(miiData);
+                const records = await this.fetchSavedMiis();
+                const resultEntry = result && (result.entry || result.item || result.miiRecord || result.record);
+                const resultId = resultEntry?.id ?? result?.id ?? result?.itemId ?? null;
+                let savedEntry;
+                if (actor) {
+                  savedEntry = records.find((entry) => String(entry.id) === String(editId)) ||
+                    (resultEntry && typeof resultEntry === 'object' ? resultEntry : null) ||
+                    { ...actor.entry, data: miiData };
+                } else {
+                  savedEntry = (resultId != null && records.find((entry) => String(entry.id) === String(resultId))) ||
+                    records.find((entry) => entry && entry.data === miiData) ||
+                    (resultEntry && typeof resultEntry === 'object' ? resultEntry : null) ||
+                    records[records.length - 1];
+                }
+                if (savedEntry && savedEntry.data == null) savedEntry = { ...savedEntry, data: miiData };
+                if (!savedEntry) throw new Error('The library saved the Mii, but its updated record could not be found.');
+                this.miiRecords = records;
+
+                if (actor) {
+                  let index = actorIndex >= 0 ? actorIndex : this.actors.indexOf(actor);
+                  if (index < 0) index = records.findIndex((entry) => String(entry.id) === String(editId));
+                  if (index < 0) throw new Error('Could not locate the edited Mii in the plaza.');
+                  this.miiRecords[index] = savedEntry;
+                  const position = returnState.actorPosition;
+                  const built = await buildFullMiiActor(this.THREE, savedEntry, this.shadowTex, index);
+                  const replacement = this._createActorFromBuilt(built, index, {
+                    position, rotationY: position.rotY, state: 'inspect', popIn: false, timer: 1e9
+                  });
+                  const old = this.actors[index];
+                  this.actors[index] = replacement;
+                  if (this.selectedActor === old || returnState.wasSelected) this.selectedActor = replacement;
+                  if (this.followActor === old) this.followActor = replacement;
+                  if (old) {
+                    if (this.scene) this.scene.remove(old.wrapper);
+                    if (old.labelEl) old.labelEl.remove();
+                    if (old.animController && typeof old.animController.cleanup === 'function') {
+                      try { old.animController.cleanup(); } catch (_) {}
+                    }
+                  }
+                  selectedAfter = replacement;
+                  this.showPillMessage('Mii updated!');
+                } else {
+                  let index = records.findIndex((entry) => entry === savedEntry ||
+                    (savedEntry.id != null && String(entry.id) === String(savedEntry.id)) ||
+                    (entry.data != null && entry.data === miiData));
+                  if (index < 0) {
+                    this.miiRecords.push(savedEntry);
+                    index = this.miiRecords.length - 1;
+                  }
+                  if (index >= this.gfx.maxMiis && index < maxMiisLimit(this.gfx)) {
+                    this.setMaxMiis(index + 1);
+                  }
+                  if (index < 0) throw new Error('Could not locate the newly saved Mii in the library.');
+                  // Resume first so any earlier records still loading finish in their canonical slots.
+                  await new Promise((resolve) => setTimeout(resolve, 150));
+                  this.resumeFromEditor();
+                  await this.spawnMissing(this.session);
+                  selectedAfter = this.actors[index] || null;
+                  focusNew = true;
+                  this.showPillMessage(selectedAfter ? 'Mii saved!' : 'Mii saved, but it is beyond the current plaza limit.');
+                }
+                console.log('[MiiPlaza] Library save succeeded:', result);
+              } catch (err) {
+                console.error('[MiiPlaza] Library save/refresh failed:', err);
+                this.showPillMessage('Saved, but plaza refresh failed: ' + (err && err.message ? err.message : String(err)), 4200);
+                if (returnState.wasSelected) selectedAfter = actor;
+              }
+            } else {
+              this.showPillMessage('Mii editor closed without saving');
+            }
+            if (!this.isOpen) await restorePlaza(selectedAfter || (returnState.wasSelected ? actor : null), focusNew);
+            else if (selectedAfter && this.actors.includes(selectedAfter)) {
+              this.showInfo(selectedAfter);
+              if (!focusNew) {
+                this.camAngle = returnState.camAngle;
+                this.camPitch = returnState.camPitch;
+                this.camDist = returnState.camDist;
+                this.camDistTarget = returnState.camDist;
+                this.camTarget.x = returnState.camTarget.x;
+                this.camTarget.z = returnState.camTarget.z;
+              }
+            }
+          },
+          sourceData,
+          void 0,
+          true
+        );
+      } catch (err) {
+        console.error('[MiiPlaza] Failed to construct MiiEditor:', err);
+        this.showPillMessage('Editor failed: ' + (err && err.message ? err.message : String(err)), 4200);
+        restorePlaza(returnState.wasSelected ? actor : null, false);
+      }
+    }
+
     onResize = () => {
       if (!this.isOpen || !this.renderer || !this.camera || !this.host) return;
       const w = this.host.clientWidth;
@@ -5702,6 +6385,46 @@ diffuseColor.rgb = mix(diffuseColor.rgb, uFadeColor, plazaFade);
       this.applyRenderResolution();
       this.applyReflectionSettings(); // reflection target follows the canvas size
     };
+
+    // [EDITOR] Pause the plaza for the editor: stop the tick loop + hide the overlay,
+    // but keep the shared renderer alive (the editor uses getSharedRenderer()).
+    pauseForEditor() {
+      this.hideInfo();
+      this.closeSettings();
+      this.isOpen = false;
+      if (this.rafId) { cancelAnimationFrame(this.rafId); this.rafId = null; }
+      this.overlay.classList.remove('active');
+      // Don't dispose the renderer — the editor needs it.
+    }
+
+    // [EDITOR] Resume the plaza after the editor closes.
+    resumeFromEditor() {
+      this.isOpen = true;
+      this.overlay.classList.add('active');
+      // Re-render
+      const session = this.session;
+      let lastTime = performance.now();
+      const tick = (now) => {
+        if (!this.isOpen || session !== this.session) return;
+        const dt = Math.min(0.05, (now - lastTime) / 1000);
+        lastTime = now;
+        this.countFrame(now);
+        if (this.floorUniforms) this.floorUniforms.uTime.value = now / 1000;
+        this.updateCamera(dt);
+        this.updateAudioListener();
+        this.updateActors(this.THREE, dt);
+        this.prepareFrame();
+        this.renderShadowMap();
+        this.renderReflection();
+        this.applyPassVisibility('_pMain');
+        this.renderer.render(this.scene, this.camera);
+        this.restorePassVisibility();
+        plazaFrame.active = false;
+        this.updateLabels(this.THREE);
+        this.rafId = requestAnimationFrame(tick);
+      };
+      this.rafId = requestAnimationFrame(tick);
+    }
 
     close() {
       this.hideInfo();
